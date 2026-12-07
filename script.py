@@ -782,9 +782,11 @@ def _speedtest_country(proxies: dict | None) -> str | None:
 
 
 def build_speedtest_remark(country: str | None, idx: int, kbps: float) -> str:
-    """Speedtest remark, speedtest file only: {flag}-{CC}-{NNN}-{speed}KB.
+    """Speedtest remark, speedtest file only:
+    {flag}-{CC}-@Surfboardv2ray-{NNN}-{speed}KB.
 
-    e.g. 🇮🇷-IR-001-482KB, 🇩🇪-DE-042-97KB. Unknown country -> "UN" with no flag.
+    e.g. 🇮🇷-IR-@Surfboardv2ray-001-482KB,
+    🇩🇪-DE-@Surfboardv2ray-042-97KB. Unknown country -> "UN" with no flag.
     No DEAD variant is used here: only configs passing the gate are saved.
     """
     cc = (country or "UN").upper()
@@ -792,7 +794,7 @@ def build_speedtest_remark(country: str | None, idx: int, kbps: float) -> str:
         cc = "UN"
     flag = _geo_country_flag(cc) if cc != "UN" else ""
     head = f"{flag}-{cc}" if flag else cc
-    return f"{head}-{idx:03d}-{kbps:.0f}KB"
+    return f"{head}-@Surfboardv2ray-{idx:03d}-{kbps:.0f}KB"
 
 
 def _write_speedtest_log(path: Path, entries: list[tuple[str, dict]]) -> None:
