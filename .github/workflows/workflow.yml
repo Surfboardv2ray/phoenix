@@ -14,6 +14,11 @@ on:
         required: true
         type: boolean
         default: true
+      enable_speedtest:
+        description: 'Run the speedtest stage (100 KB probe; results in latest/speedtest.txt)'
+        required: true
+        type: boolean
+        default: true
 
 jobs:
   update:
@@ -22,8 +27,12 @@ jobs:
       contents: write
 
     # Manual runs follow the checkbox. Scheduled runs leave error-log retention OFF.
+    # Speedtest is the opposite: scheduled runs default ON, manual runs follow
+    # the enable_speedtest checkbox. The script reads ENABLE_SPEEDTEST from
+    # the environment ("true"/"false"); when unset it defaults to ON.
     env:
       SAVE_ERROR_LOGS: ${{ github.event_name == 'workflow_dispatch' && inputs.save_error_logs }}
+      ENABLE_SPEEDTEST: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_speedtest }}
 
     steps:
       - name: Checkout Repository
@@ -151,6 +160,8 @@ jobs:
           retention-days: 14
 
       # Stable latest/ snapshots are uploaded independently of the timestamped archives.
+      # latest/speedtest.txt is included here via latest/ (no separate artifact
+      # step): it is refreshed by the script alongside the other latest files.
       - name: Upload Latest Proxy Lists
         if: always() && hashFiles('latest/**') != ''
         uses: actions/upload-artifact@v4
@@ -201,6 +212,8 @@ jobs:
 
           # Always stage the stable latest proxy lists.
           # -f includes them even if latest/ is accidentally listed in .gitignore.
+          # This already covers latest/speedtest.txt (present when the
+          # speedtest ran, cleared/empty when it was off) — no extra stage.
           if [[ -d "latest" ]]; then
             git add -f -A -- latest/
             echo "Latest proxy lists staged for repository commit."
