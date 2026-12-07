@@ -4,7 +4,7 @@ name: Auto Update Proxies
 on:
   # Runs every 6 hours. Scheduled runs do not retain error logs by default.
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */3 * * *'
 
   # Manual runs expose an ON/OFF checkbox for retaining error logs.
   workflow_dispatch:
