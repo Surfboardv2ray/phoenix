@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,36 @@ REDDIT_BLOCKED_MARKERS = (
     "blocked by network security",
     "if you think you've been blocked by mistake",
 )
+
+
+# ---- Optional speedtest stage (adapted from cautious-memory proxy-pipeline.py) ----
+# Master switch, following the ENABLE_GEOLOCATION pattern above.
+# Default ON. Overridable from the environment: set ENABLE_SPEEDTEST to
+# "true"/"false" (case-insensitive); when set, the env var takes precedence
+# over this constant, so the GitHub workflow can toggle it per run.
+# When OFF, the speedtest does zero extra work: no trace request, no download
+# probe, no speedtest output content, and latest/speedtest.txt is cleared
+# by refresh_latest_outputs() (missing source -> empty destination).
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+ENABLE_SPEEDTEST = _env_bool("ENABLE_SPEEDTEST", True)
+
+# Single 100 KB probe, exactly as in the pipeline script. PASS = the full
+# payload arrives within the wall-clock budget. Raw KB/s is logged but is
+# NOT a gate. No retry, no mirror fallback.
+SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=100000"
+SPEEDTEST_BYTES = 100_000
+SPEEDTEST_DEADLINE = 3.0
+SPEEDTEST_READ_TIMEOUT = 1.0
+SPEEDTEST_CHUNK = 8192
+# Country for the speedtest remark, fetched through the same proxy tunnel.
+SPEEDTEST_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+SPEEDTEST_TRACE_TIMEOUT = 5
 
 
 # ---- Optional post-check geolocation sorting ----
@@ -668,16 +699,122 @@ def reddit_direct_control() -> tuple[str, str]:
         return f"Unreachable: {type(exc).__name__}: {exc}", f"direct_runner_exception={exc!r}"
 
 
-def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
-    """Return (works, gemini_ok, reddit_ok, gemini_status, reddit_status, reddit_details, reddit_category).
+# ---------------------------------------------------------------- speedtest
+# Adapted from cautious-memory proxy-pipeline.py speed_check() /
+# build_enriched_remark(). Runs inside test_one()'s existing Xray session
+# (same SOCKS5 tunnel), after the base endpoint checks and after the
+# Gemini/Reddit checks, so no second Xray start per config is needed.
+def _speedtest_probe(proxies: dict | None) -> dict:
+    """ONE 100 KB download. PASS = full payload within SPEEDTEST_DEADLINE.
+
+    Returns a dict with kbps (includes connect/TTFB), received, seconds,
+    ttfb, throughput (excludes TTFB), ok (the pass gate) and state.
+    Any RequestException means no data / fail. No retry, no mirror.
+    """
+    start = time.monotonic()
+    received = 0
+    first_byte = 0.0
+    try:
+        with requests.get(SPEEDTEST_URL, headers=HEADERS, proxies=proxies,
+                          timeout=(SPEEDTEST_DEADLINE, SPEEDTEST_READ_TIMEOUT),
+                          stream=True) as r:
+            if r.status_code == 200:
+                for chunk in r.iter_content(SPEEDTEST_CHUNK):
+                    if not chunk:
+                        continue
+                    if first_byte == 0.0:
+                        first_byte = time.monotonic()
+                    received += len(chunk)
+                    if (received >= SPEEDTEST_BYTES
+                            or (time.monotonic() - start) >= SPEEDTEST_DEADLINE):
+                        break
+    except requests.RequestException:
+        pass
+    elapsed = max(time.monotonic() - start, 1e-6)
+    received = min(received, SPEEDTEST_BYTES)
+    transfer = max(elapsed - (first_byte - start if first_byte else 0.0), 1e-6)
+    complete = received >= SPEEDTEST_BYTES
+    ok = complete and elapsed <= SPEEDTEST_DEADLINE
+    state = "full" if complete else ("partial or late" if received else "no data")
+    return {
+        "ok": ok,
+        "kbps": (received / 1000.0) / elapsed,
+        "received": received,
+        "seconds": elapsed,
+        "ttfb": (first_byte - start) if first_byte else elapsed,
+        "throughput": (received / 1000.0) / transfer,
+        "country": None,
+        "state": state,
+    }
+
+
+def speedtest_passes(speed: dict | None) -> bool:
+    """The pipeline PASS gate: full 100 KB AND within 3.0 s. KB/s is not gated."""
+    if not speed:
+        return False
+    return speed.get("received", 0) >= SPEEDTEST_BYTES and speed.get("seconds", 0) <= SPEEDTEST_DEADLINE
+
+
+def _speedtest_country(proxies: dict | None) -> str | None:
+    """One trace call through the same tunnel; parse the `loc=` country code.
+
+    Returns a 2-letter uppercase code, or None (caller falls back to "UN").
+    """
+    try:
+        r = requests.get(SPEEDTEST_TRACE_URL, proxies=proxies,
+                         timeout=SPEEDTEST_TRACE_TIMEOUT, allow_redirects=True)
+        if r.status_code != 200:
+            return None
+        for line in (r.text or "").splitlines():
+            if line.startswith("loc="):
+                cc = line.split("=", 1)[1].strip().upper()
+                if re.fullmatch(r"[A-Z]{2}", cc):
+                    return cc
+                return None
+    except requests.RequestException:
+        return None
+    return None
+
+
+def build_speedtest_remark(country: str | None, idx: int, kbps: float) -> str:
+    """Speedtest remark, speedtest file only: {flag}-{CC}-{NNN}-{speed}KB.
+
+    e.g. 🇮🇷-IR-001-482KB, 🇩🇪-DE-042-97KB. Unknown country -> "UN" with no flag.
+    No DEAD variant is used here: only configs passing the gate are saved.
+    """
+    cc = (country or "UN").upper()
+    if not re.fullmatch(r"[A-Z]{2}", cc):
+        cc = "UN"
+    flag = _geo_country_flag(cc) if cc != "UN" else ""
+    head = f"{flag}-{cc}" if flag else cc
+    return f"{head}-{idx:03d}-{kbps:.0f}KB"
+
+
+def _write_speedtest_log(path: Path, entries: list[tuple[str, dict]]) -> None:
+    """Per-config speed log, sorted fastest-first (pipeline speed_test.txt style)."""
+    ordered = sorted(entries, key=lambda t: t[1].get("kbps", 0.0), reverse=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        for i, (uri, s) in enumerate(ordered, 1):
+            f.write(f"[{i}] {s.get('kbps', 0.0):9.1f} KB/s  "
+                    f"{s.get('received', 0):6d}/{SPEEDTEST_BYTES} B  "
+                    f"{s.get('seconds', 0.0):4.2f}s  ttfb {s.get('ttfb', 0.0):4.2f}s  "
+                    f"throughput {s.get('throughput', 0.0):8.1f} KB/s  {s.get('state', 'no data')}\n")
+            f.write(f"URI: {uri}\n")
+            f.write("-" * 80 + "\n")
+
+
+def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str, dict | None]:
+    """Return (works, gemini_ok, reddit_ok, gemini_status, reddit_status, reddit_details, reddit_category, speed).
 
     `works` is the result of the original 3 reachability checks.
     Site compatibility checks run independently after those checks pass.
+    `speed` is the speedtest probe dict (or None when the speedtest is
+    disabled or the base checks failed, so no probe ran).
     """
     outbound = build_outbound(p)
     if not outbound:
         return (False, False, False,
-                "Failed to build outbound configuration (invalid or missing address/port).", "", "", "")
+                "Failed to build outbound configuration (invalid or missing address/port).", "", "", "", None)
 
     port = free_port()
     cfg = {
@@ -714,7 +851,7 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
                     pass
                 logs_str = "".join(xray_output)
                 return (False, False, False,
-                        f"Xray failed to bind/open port {port} within timeout.\nXray Debug Logs:\n{logs_str}", "", "", "")
+                        f"Xray failed to bind/open port {port} within timeout.\nXray Debug Logs:\n{logs_str}", "", "", "", None)
 
             proxy_url = f"socks5h://127.0.0.1:{port}"
             proxies = {"http": proxy_url, "https": proxy_url}
@@ -726,7 +863,7 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
                         proc.terminate()
                         proc.wait(timeout=2)
                         return (False, False, False,
-                                f"Test endpoint {url} returned failure status code: {r.status_code}", "", "", "")
+                                f"Test endpoint {url} returned failure status code: {r.status_code}", "", "", "", None)
                 except requests.RequestException as req_err:
                     proc.terminate()
                     proc.wait(timeout=2)
@@ -738,7 +875,7 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
                         pass
                     logs_str = "".join(xray_output)
                     return (False, False, False,
-                            f"Request exception connecting to test endpoint {url}: {req_err}.\nXray Debug Logs:\n{logs_str}", "", "", "")
+                            f"Request exception connecting to test endpoint {url}: {req_err}.\nXray Debug Logs:\n{logs_str}", "", "", "", None)
 
             # ---- Base checks passed. Check Gemini and Reddit independently. ----
             gemini_ok = False
@@ -770,8 +907,19 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
                 reddit_details = f"request_exception={reddit_err!r}"
                 reddit_category = "unreachable"
 
+            # ---- Speedtest, only after the base checks passed, in this
+            # same Xray session. When disabled, speed stays None and no
+            # trace/download request is made at all.
+            speed = None
+            if ENABLE_SPEEDTEST:
+                speed = _speedtest_probe(proxies)
+                if speedtest_passes(speed):
+                    # Country is needed only for the remark of a passing
+                    # config: one trace call, max, per config.
+                    speed["country"] = _speedtest_country(proxies)
+
             return (True, gemini_ok, reddit_ok, gemini_status,
-                    reddit_status, reddit_details, reddit_category)
+                    reddit_status, reddit_details, reddit_category, speed)
         finally:
             proc.terminate()
             try:
@@ -803,7 +951,7 @@ def socks_support_available() -> bool:
 def render_progress(done: int, total: int, passed: int, failed: int,
                     skipped: int, gemini_pass: int, reddit_pass: int,
                     reddit_attempted: int, gemini_reddit_pass: int,
-                    start: float) -> None:
+                    start: float, speedtest_pass: int = 0) -> None:
     pct = done / total if total else 1.0
     bar_w = 30
     filled = int(bar_w * pct)
@@ -815,6 +963,7 @@ def render_progress(done: int, total: int, passed: int, failed: int,
         if done % 50 == 0 or done == total:
             print(f"  {done}/{total}  PASS {passed}  GEMINI {gemini_pass}  "
                   f"REDDIT {reddit_pass}/{reddit_attempted}  BOTH {gemini_reddit_pass}  "
+                  f"SPEEDTEST {speedtest_pass}  "
                   f"FAIL {failed}  SKIP {skipped}")
         return
 
@@ -822,6 +971,7 @@ def render_progress(done: int, total: int, passed: int, failed: int,
         f"\r  [{bar}] {done}/{total} ({pct * 100:5.1f}%)  "
         f"PASS {passed}  GEMINI {gemini_pass}  "
         f"REDDIT {reddit_pass}/{reddit_attempted}  BOTH {gemini_reddit_pass}  "
+        f"SPEEDTEST {speedtest_pass}  "
         f"FAIL {failed}  SKIP {skipped}  "
         f"ETA {eta:4.0f}s"
     )
@@ -902,6 +1052,9 @@ def refresh_latest_outputs(stamp: str | None) -> None:
 
     If the relevant geolocation switch is off, those files use archive_all.
     working64.txt always retains its original archive_all source.
+    speedtest.txt always uses archive_all/{stamp}_speedtest.txt; when the
+    speedtest is disabled (or no config passed it) that source is missing
+    and latest/speedtest.txt is cleared, like the other latest files.
 
     Missing source files are written as empty files, so stale results never
     look current. Each destination is replaced atomically.
@@ -940,6 +1093,11 @@ def refresh_latest_outputs(stamp: str | None) -> None:
                 if use_geo_gemini_reddit
                 else f"{stamp}_gemini_reddit_working.txt"
             ),
+        ),
+        (
+            "speedtest.txt",
+            ARCHIVE_DIR,
+            f"{stamp}_speedtest.txt",
         ),
     )
 
@@ -1476,11 +1634,16 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
     gemini_txt = ARCHIVE_DIR / f"{stamp}_gemini_compatible_working.txt"
     gemini_b64 = ARCHIVE_DIR / f"{stamp}_gemini_compatible_working_base64.txt"
     gemini_reddit_txt = ARCHIVE_DIR / f"{stamp}_gemini_reddit_working.txt"
+    speedtest_txt = ARCHIVE_DIR / f"{stamp}_speedtest.txt"
     working_txt.write_text("", encoding="utf-8")
     working_b64.write_text("", encoding="utf-8")
     gemini_txt.write_text("", encoding="utf-8")
     gemini_b64.write_text("", encoding="utf-8")
     gemini_reddit_txt.write_text("", encoding="utf-8")
+    if ENABLE_SPEEDTEST:
+        speedtest_txt.write_text("", encoding="utf-8")
+    else:
+        log("Speedtest disabled (ENABLE_SPEEDTEST=False); no speed probe will run.")
 
     if not socks_support_available():
         log("ERROR: SOCKS proxy support is missing from this Python environment.")
@@ -1517,6 +1680,13 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
         gemini_reddit_working.append(uri)
         _append_line(gemini_reddit_txt, uri)
 
+    speedtest_working: list[str] = []
+    speedtest_entries: list[tuple[str, dict]] = []
+
+    def record_speedtest(uri: str) -> None:
+        speedtest_working.append(uri)
+        _append_line(speedtest_txt, uri)
+
     passed = 0
     failed = 0
     gemini_pass = 0
@@ -1530,6 +1700,7 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
     reddit_unreachable = 0
     reddit_other_fail = 0
     gemini_reddit_pass = 0
+    speedtest_pass = 0
     start = time.time()
     direct_reddit_status, direct_reddit_details = reddit_direct_control()
     log(f"Direct runner Reddit control (NOT through Xray): {direct_reddit_status}")
@@ -1545,7 +1716,7 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
             uri, p = futures[fut]
             try:
                 (works, gemini_ok, reddit_ok, gemini_status, reddit_status,
-                 reddit_details, reddit_category) = fut.result()
+                 reddit_details, reddit_category, speed) = fut.result()
                 if works:
                     record_working(uri)
                     passed += 1
@@ -1575,6 +1746,20 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
                     if gemini_ok and reddit_ok:
                         record_gemini_reddit(uri)
                         gemini_reddit_pass += 1
+                    # Speedtest runs on every config that passed the base
+                    # endpoint checks (not only Gemini/Reddit ones). The
+                    # probe itself already ran inside test_one(); here we
+                    # only decide, number and save the passing configs.
+                    if speed is not None:
+                        speedtest_entries.append((uri, speed))
+                        if speedtest_passes(speed):
+                            speedtest_pass += 1
+                            remark = build_speedtest_remark(
+                                speed.get("country"), speedtest_pass, speed.get("kbps", 0.0))
+                            try:
+                                record_speedtest(_geo_replace_remark(uri, remark))
+                            except Exception as exc:
+                                log(f"  Speedtest remark update failed for {uri[:70]}: {exc}")
                 else:
                     failed += 1
                     detailed_failures.append((uri, p, gemini_status))
@@ -1586,7 +1771,7 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
                 log(f"  ERR testing {uri[:70]}: {e}")
             render_progress(done, len(testable), passed, failed, skipped,
                             gemini_pass, reddit_pass, reddit_attempted,
-                            gemini_reddit_pass, start)
+                            gemini_reddit_pass, start, speedtest_pass)
 
     if IS_TTY:
         sys.stdout.write("\n")
@@ -1606,6 +1791,24 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
         f"Other HTTP errors: {reddit_http_errors}  "
         f"Unreachable: {reddit_unreachable}  Other: {reddit_other_fail}")
     log(f"Gemini + Reddit compatible: {gemini_reddit_pass}")
+    if ENABLE_SPEEDTEST:
+        speed_log = LOG_DIR / f"{stamp}_speedtest.txt"
+        _write_speedtest_log(speed_log, speedtest_entries)
+        oks = [sp["kbps"] for _, sp in speedtest_entries if sp.get("received", 0) > 0]
+        full = sum(1 for _, sp in speedtest_entries if sp.get("received", 0) >= SPEEDTEST_BYTES)
+        within = sum(1 for _, sp in speedtest_entries if speedtest_passes(sp))
+        no_data = sum(1 for _, sp in speedtest_entries if sp.get("received", 0) == 0)
+        base = (f"Speedtest (100KB/3s single probe): tested {len(speedtest_entries)}  "
+                f"passed {speedtest_pass}  full {full}  within-3s {within}  no-data {no_data}")
+        if oks:
+            log(base + f"  |  avg {statistics.mean(oks):.1f}  "
+                       f"median {statistics.median(oks):.1f}  max {max(oks):.1f} KB/s")
+        else:
+            log(base)
+        log(f"Saved speedtest log: {speed_log}")
+        log(f"Saved: {speedtest_txt}  ({len(speedtest_working)} configs)")
+    else:
+        log("Speedtest disabled: no speedtest output produced; latest/speedtest.txt will be cleared.")
 
     # Save per-config outcomes and response metadata/body excerpts. A generic
     # 403 is kept separate from a confirmed Reddit network-security page.
