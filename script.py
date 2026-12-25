@@ -176,6 +176,10 @@ CONFIG_RE = re.compile(
 IS_TTY = sys.stdout.isatty()
 
 
+class OutboundBuildError(ValueError):
+    """A parsed subscription cannot be represented by the installed Xray core."""
+
+
 # ---------------------------------------------------------------- helpers
 def ensure_dirs() -> None:
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -312,6 +316,7 @@ def parse_vmess(uri: str) -> dict | None:
         "sni": data.get("sni", ""),
         "alpn": data.get("alpn", ""),
         "fp": data.get("fp", ""),
+        "mode": data.get("mode", ""),
         "remark": data.get("ps", ""),
     }
 
@@ -334,9 +339,11 @@ def parse_url_style(uri: str, protocol: str) -> dict | None:
             "fp": _q(params, "fp", ""),
             "alpn": _q(params, "alpn", ""),
             "flow": _q(params, "flow", ""),
+            "encryption": _q(params, "encryption", "none") or "none",
             "serviceName": _q(params, "serviceName", ""),
             "pbk": _q(params, "pbk", ""),
             "sid": _q(params, "sid", ""),
+            "pqv": _q(params, "pqv", ""),
             "headerType": _q(params, "headerType", ""),
             "mode": _q(params, "mode", ""),
         }
@@ -412,8 +419,10 @@ def fingerprint(p: dict) -> tuple:
         p.get("path") or "",
         p.get("serviceName") or "",
         p.get("flow") or "",
+        p.get("encryption") or "none",
         p.get("pbk") or "",
         p.get("sid") or "",
+        p.get("pqv") or "",
         p.get("headerType") or "",
         p.get("alterId") or 0,
     )
@@ -421,114 +430,203 @@ def fingerprint(p: dict) -> tuple:
 
 # ---------------------------------------------------------------- xray test
 def build_stream(p: dict) -> dict:
-    network = p.get("network") or "tcp"
-    tls = p.get("tls") or ""
-    host = p.get("host") or ""
-    path = p.get("path") or "/"
-    stream: dict = {"network": network}
+    """Build streamSettings using the current Xray-core configuration schema.
 
-    if network == "ws":
-        ws = {"path": path}
+    Xray 26.12.x uses `method` (not `network`) and renamed the old `tcp` and
+    `ws` method identifiers to `raw` and `websocket`. The old standalone
+    `http`/`h2` transport was removed; it is deliberately rejected rather
+    than being silently rewritten as XHTTP, which is not wire-compatible.
+    """
+    network = str(p.get("network") or "tcp").strip().lower()
+    host = str(p.get("host") or "").strip()
+    path = str(p.get("path") or "/")
+    header_type = str(p.get("headerType") or "none").strip().lower()
+
+    method_aliases = {
+        "tcp": "raw",
+        "raw": "raw",
+        "ws": "websocket",
+        "websocket": "websocket",
+        "grpc": "grpc",
+        "gun": "grpc",
+        "httpupgrade": "httpupgrade",
+        "xhttp": "xhttp",
+        "splithttp": "xhttp",
+    }
+    method = method_aliases.get(network)
+    if method is None:
+        if network in ("http", "h2"):
+            raise OutboundBuildError(
+                f"Removed Xray transport {network!r}; the old HTTP/2 transport "
+                "cannot safely be converted automatically."
+            )
+        raise OutboundBuildError(f"Unsupported Xray transport: {network!r}.")
+
+    stream: dict = {"method": method}
+
+    if method == "raw":
+        if header_type in ("", "none"):
+            header = {"type": "none"}
+        elif header_type == "http":
+            request: dict = {"path": [path]}
+            if host:
+                request["headers"] = {"Host": [host]}
+            header = {"type": "http", "request": request}
+        else:
+            raise OutboundBuildError(
+                f"Unsupported RAW/TCP header type: {header_type!r}."
+            )
+        stream["rawSettings"] = {"header": header}
+
+    elif method == "websocket":
+        ws_settings: dict = {"path": path}
         if host:
-            ws["headers"] = {"Host": host}
-        stream["wsSettings"] = ws
-    elif network == "grpc":
-        stream["grpcSettings"] = {"serviceName": p.get("serviceName") or ""}
-    elif network in ("h2", "http"):
-        stream["network"] = "h2"
-        h2 = {"path": path}
+            # Current Xray has a dedicated host field; it is not a headers map.
+            ws_settings["host"] = host
+        stream["wsSettings"] = ws_settings
+
+    elif method == "grpc":
+        grpc_settings: dict = {"serviceName": p.get("serviceName") or ""}
         if host:
-            h2["host"] = [h for h in host.split(",") if h]
-        stream["httpSettings"] = h2
-    elif network == "tcp" and p.get("headerType") == "http":
-        stream["tcpSettings"] = {
-            "header": {
-                "type": "http",
-                "request": {"path": [path], "headers": {"Host": [host] if host else []}},
-            }
+            grpc_settings["authority"] = host
+        stream["grpcSettings"] = grpc_settings
+
+    elif method == "httpupgrade":
+        upgrade_settings: dict = {"path": path}
+        if host:
+            upgrade_settings["host"] = host
+        stream["httpupgradeSettings"] = upgrade_settings
+
+    elif method == "xhttp":
+        xhttp_settings: dict = {
+            "path": path,
+            "mode": p.get("mode") or "auto",
         }
-    elif network == "httpupgrade":
-        stream["httpupgradeSettings"] = {"path": path, "host": host}
-    elif network == "xhttp":
-        stream["xhttpSettings"] = {"path": path, "host": host, "mode": p.get("mode") or ""}
+        if host:
+            xhttp_settings["host"] = host
+        stream["xhttpSettings"] = xhttp_settings
 
-    if tls == "tls":
-        ts = {}
-        sni = p.get("sni") or host or p.get("address") or ""
-        if sni:
-            ts["serverName"] = sni
-        if p.get("fp"):
-            ts["fingerprint"] = p["fp"]
-        if p.get("alpn"):
-            ts["alpn"] = [a.strip() for a in p["alpn"].split(",") if a.strip()]
-        stream["security"] = "tls"
-        stream["tlsSettings"] = ts
-    elif tls == "reality":
-        rs = {}
-        if p.get("sni"):
-            rs["serverName"] = p["sni"]
-        if p.get("fp"):
-            rs["fingerprint"] = p["fp"]
-        if p.get("pbk"):
-            rs["publicKey"] = p["pbk"]
-        if p.get("sid"):
-            rs["shortId"] = p["sid"]
-        stream["security"] = "reality"
-        stream["realitySettings"] = rs
-    else:
+    tls = str(p.get("tls") or "").strip().lower()
+    if tls in ("", "none", "false", "0"):
         stream["security"] = "none"
+    elif tls == "tls":
+        tls_settings: dict = {}
+        server_name = p.get("sni") or host or p.get("address") or ""
+        if server_name:
+            tls_settings["serverName"] = server_name
+        if p.get("fp"):
+            tls_settings["fingerprint"] = p["fp"]
+        if p.get("alpn"):
+            tls_settings["alpn"] = [
+                item.strip() for item in str(p["alpn"]).split(",") if item.strip()
+            ]
+        stream["security"] = "tls"
+        stream["tlsSettings"] = tls_settings
+    elif tls == "reality":
+        public_key = str(p.get("pbk") or "").strip()
+        if not public_key:
+            raise OutboundBuildError(
+                "REALITY config is missing its public key (pbk); current Xray "
+                "requires it as realitySettings.password."
+            )
+        server_name = p.get("sni") or host or p.get("address") or ""
+        if not server_name:
+            raise OutboundBuildError("REALITY config is missing serverName/SNI.")
+        if method not in ("raw", "xhttp", "grpc"):
+            raise OutboundBuildError(
+                f"REALITY is not supported with the {method!r} transport."
+            )
+
+        reality_settings: dict = {
+            "serverName": server_name,
+            # Current Xray renamed the client-side `publicKey` field to `password`.
+            "password": public_key,
+            "fingerprint": p.get("fp") or "chrome",
+        }
+        if p.get("sid"):
+            reality_settings["shortId"] = p["sid"]
+        if p.get("pqv"):
+            reality_settings["mldsa65Verify"] = p["pqv"]
+        stream["security"] = "reality"
+        stream["realitySettings"] = reality_settings
+    else:
+        raise OutboundBuildError(f"Unsupported Xray security mode: {tls!r}.")
 
     return stream
 
 
-def build_outbound(p: dict) -> dict | None:
-    proto = p["protocol"]
-    if not p.get("address") or not p.get("port"):
-        return None
+def build_outbound(p: dict) -> dict:
+    """Build a single-endpoint outbound in the flat Xray 26.12+ format."""
+    proto = str(p.get("protocol") or "").strip().lower()
+    address = str(p.get("address") or "").strip()
+    if not address:
+        raise OutboundBuildError("Missing server address.")
+
     try:
-        port = int(p["port"])
+        port = int(p.get("port") or 0)
     except (TypeError, ValueError):
-        return None
+        raise OutboundBuildError(f"Invalid server port: {p.get('port')!r}.") from None
+    if not 1 <= port <= 65535:
+        raise OutboundBuildError(f"Server port is outside 1-65535: {port}.")
 
     if proto in ("vmess", "vless"):
-        user: dict = {"id": p["uuid"]}
+        user_id = str(p.get("uuid") or "").strip()
+        if not user_id:
+            raise OutboundBuildError(f"{proto.upper()} config is missing its user ID.")
+
+        # In Xray 26.12+, address, port and authentication fields are direct
+        # members of `settings`; `settings.vnext` has been removed.
+        settings: dict = {
+            "address": address,
+            "port": port,
+            "id": user_id,
+        }
         if proto == "vmess":
-            user["alterId"] = int(p.get("alterId") or 0)
-            user["security"] = p.get("security") or "auto"
+            settings["security"] = p.get("security") or "auto"
         else:
-            user["encryption"] = "none"
+            settings["encryption"] = p.get("encryption") or "none"
             if p.get("flow"):
-                user["flow"] = p["flow"]
+                settings["flow"] = p["flow"]
         return {
             "protocol": proto,
-            "settings": {"vnext": [{
-                "address": p["address"],
-                "port": port,
-                "users": [user],
-            }]},
+            "settings": settings,
             "streamSettings": build_stream(p),
         }
+
     if proto == "trojan":
+        password = str(p.get("uuid") or "")
+        if not password:
+            raise OutboundBuildError("Trojan config is missing its password.")
         return {
             "protocol": "trojan",
-            "settings": {"servers": [{
-                "address": p["address"],
+            # Xray 26.12+ uses flat settings; settings.servers is removed.
+            "settings": {
+                "address": address,
                 "port": port,
-                "password": p["uuid"],
-            }]},
+                "password": password,
+            },
             "streamSettings": build_stream(p),
         }
+
     if proto == "ss":
+        method = str(p.get("method") or "").strip()
+        password = str(p.get("password") or "")
+        if not method or not password:
+            raise OutboundBuildError(
+                "Shadowsocks config is missing its encryption method or password."
+            )
         return {
             "protocol": "shadowsocks",
-            "settings": {"servers": [{
-                "address": p["address"],
+            # Xray 26.12+ uses flat settings; settings.servers is removed.
+            "settings": {
+                "address": address,
                 "port": port,
-                "method": p["method"],
-                "password": p["password"],
-            }]},
+                "method": method,
+                "password": password,
+            },
         }
-    return None
+
+    raise OutboundBuildError(f"Unsupported protocol for Xray tester: {proto!r}.")
 
 
 def free_port() -> int:
@@ -539,9 +637,13 @@ def free_port() -> int:
     return port
 
 
-def wait_port(port: int, timeout: float = 5.0) -> bool:
-    start = time.time()
-    while time.time() - start < timeout:
+def wait_port(port: int, timeout: float = 5.0,
+              process: subprocess.Popen | None = None) -> bool:
+    """Wait for the local SOCKS listener, returning early if Xray exits."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        if process is not None and process.poll() is not None:
+            return False
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.4):
                 return True
@@ -821,8 +923,9 @@ def _speedtest_config(uri: str) -> tuple[str, dict | None]:
     parsed = parse_config(uri)
     if not parsed:
         return uri, None
-    outbound = build_outbound(parsed)
-    if not outbound:
+    try:
+        outbound = build_outbound(parsed)
+    except OutboundBuildError:
         return uri, None
     port = free_port()
     cfg = {
@@ -845,7 +948,7 @@ def _speedtest_config(uri: str) -> tuple[str, dict | None]:
             text=True,
         )
         try:
-            if not wait_port(port, 5.0):
+            if not wait_port(port, 5.0, process=proc):
                 return uri, None
             proxy_url = f"socks5h://127.0.0.1:{port}"
             proxies = {"http": proxy_url, "https": proxy_url}
@@ -854,7 +957,8 @@ def _speedtest_config(uri: str) -> tuple[str, dict | None]:
                 speed["country"] = _speedtest_country(proxies)
             return uri, speed
         finally:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -955,10 +1059,11 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
     The speedtest is NOT run here: it is a separate post-stage that
     runs only on configs that passed both Gemini and Reddit.
     """
-    outbound = build_outbound(p)
-    if not outbound:
+    try:
+        outbound = build_outbound(p)
+    except OutboundBuildError as exc:
         return (False, False, False,
-                "Failed to build outbound configuration (invalid or missing address/port).", "", "", "")
+                f"Unsupported/invalid Xray configuration: {exc}", "", "", "")
 
     port = free_port()
     cfg = {
@@ -985,8 +1090,9 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
         xray_output = []
 
         try:
-            if not wait_port(port, 5.0):
-                proc.terminate()
+            if not wait_port(port, 5.0, process=proc):
+                if proc.poll() is None:
+                    proc.terminate()
                 try:
                     stdout, _ = proc.communicate(timeout=2)
                     if stdout:
@@ -1004,13 +1110,15 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
                 try:
                     r = requests.get(url, proxies=proxies, timeout=TEST_TIMEOUT, allow_redirects=True)
                     if r.status_code >= 500:
-                        proc.terminate()
-                        proc.wait(timeout=2)
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=2)
                         return (False, False, False,
                                 f"Test endpoint {url} returned failure status code: {r.status_code}", "", "", "")
                 except requests.RequestException as req_err:
-                    proc.terminate()
-                    proc.wait(timeout=2)
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
                     try:
                         out, _ = proc.communicate(timeout=1)
                         if out:
@@ -1054,7 +1162,8 @@ def test_one(p: dict) -> tuple[bool, bool, bool, str, str, str, str]:
             return (True, gemini_ok, reddit_ok, gemini_status,
                     reddit_status, reddit_details, reddit_category)
         finally:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
             try:
                 stdout, _ = proc.communicate(timeout=3)
                 if stdout:
@@ -1078,6 +1187,103 @@ def socks_support_available() -> bool:
         return True
     except ImportError:
         return False
+
+
+
+def xray_config_preflight() -> bool:
+    """Validate the flat outbound schemas before starting the proxy test pool.
+
+    This catches an Xray/core schema mismatch once, instead of incorrectly
+    recording thousands of configs as dead proxies. `-test` parses the config
+    without opening listeners or connecting to the sample server addresses.
+    """
+    test_config = {
+        "log": {"loglevel": "warning"},
+        "outbounds": [
+            {
+                "protocol": "vmess",
+                "settings": {
+                    "address": "127.0.0.1", "port": 1,
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "security": "auto",
+                },
+                "streamSettings": {
+                    "method": "raw",
+                    "rawSettings": {"header": {"type": "none"}},
+                },
+            },
+            {
+                "protocol": "vless",
+                "settings": {
+                    "address": "127.0.0.1", "port": 1,
+                    "id": "00000000-0000-4000-8000-000000000002",
+                    "encryption": "none",
+                },
+                "streamSettings": {"method": "websocket", "wsSettings": {"path": "/"}},
+            },
+            {
+                "protocol": "vless",
+                "settings": {
+                    "address": "127.0.0.1", "port": 1,
+                    "id": "00000000-0000-4000-8000-000000000003",
+                    "encryption": "none",
+                },
+                "streamSettings": {
+                    "method": "xhttp",
+                    "security": "reality",
+                    "xhttpSettings": {"path": "/", "mode": "auto"},
+                    "realitySettings": {
+                        "serverName": "example.com",
+                        "fingerprint": "chrome",
+                        "password": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+                    },
+                },
+            },
+            {
+                "protocol": "trojan",
+                "settings": {
+                    "address": "127.0.0.1", "port": 1,
+                    "password": "preflight-password",
+                },
+                "streamSettings": {
+                    "method": "grpc", "grpcSettings": {"serviceName": "preflight"},
+                },
+            },
+            {
+                "protocol": "shadowsocks",
+                "settings": {
+                    "address": "127.0.0.1", "port": 1,
+                    "method": "aes-128-gcm", "password": "preflight-password",
+                },
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="xray-preflight-") as tmp:
+        config_path = Path(tmp) / "preflight.json"
+        config_path.write_text(json.dumps(test_config), encoding="utf-8")
+        try:
+            result = subprocess.run(
+                [XRAY_BINARY, "run", "-test", "-c", str(config_path)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"ERROR: Xray configuration preflight could not run: {exc}")
+            return False
+
+    if result.returncode != 0:
+        details = "\n".join(
+            part.strip() for part in (result.stdout, result.stderr) if part and part.strip()
+        )
+        log("ERROR: Xray rejected the script's current flat outbound schema.")
+        if details:
+            log(f"Xray preflight diagnostics: {details[-4000:]}")
+        return False
+
+    log("Xray configuration preflight passed (flat outbounds, current transports, and REALITY password field).")
+    return True
 
 
 # ---------------------------------------------------------------- progress
@@ -1462,9 +1668,10 @@ def _geo_exit_ip_for_config(uri: str) -> str | None:
         _GEO_EXIT_IP_CACHE[uri] = None
         return None
 
-    outbound = build_outbound(parsed)
-    if not outbound:
-        log(f"Geolocation skipped: unsupported/invalid Xray outbound: {uri[:90]}")
+    try:
+        outbound = build_outbound(parsed)
+    except OutboundBuildError as exc:
+        log(f"Geolocation skipped: {exc} ({uri[:90]})")
         _GEO_EXIT_IP_CACHE[uri] = None
         return None
 
@@ -1500,7 +1707,7 @@ def _geo_exit_ip_for_config(uri: str) -> str | None:
                 return None
 
             try:
-                if not wait_port(port, timeout=5.0):
+                if not wait_port(port, timeout=5.0, process=proc):
                     log(f"Geolocation Xray did not open local SOCKS port for {uri[:90]}")
                 else:
                     proxy_url = f"socks5h://127.0.0.1:{port}"
@@ -1752,13 +1959,25 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
     # ---- split into testable vs skipped ----
     testable: list[tuple[str, dict]] = []
     skipped = 0
+    skipped_reasons: dict[str, int] = {}
+    skipped_examples: list[str] = []
     for uri, p in unique:
-        if build_outbound(p) is None:
+        try:
+            build_outbound(p)
+        except OutboundBuildError as exc:
             skipped += 1
+            reason = str(exc)
+            skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+            if len(skipped_examples) < 5:
+                skipped_examples.append(f"{reason} | {uri[:100]}")
         else:
             testable.append((uri, p))
     if skipped:
-        log(f"  {skipped} configs skipped (unsupported protocol for xray tester)")
+        log(f"  {skipped} configs skipped (unsupported/invalid Xray protocol or transport)")
+        for reason, count in sorted(skipped_reasons.items(), key=lambda item: (-item[1], item[0]))[:10]:
+            log(f"    SKIP {count}x: {reason}")
+        for example in skipped_examples:
+            log(f"    Example: {example}")
 
     working_txt = ARCHIVE_DIR / f"{stamp}_working.txt"
     working_b64 = ARCHIVE_DIR / f"{stamp}_working_base64.txt"
@@ -1781,6 +2000,11 @@ def _run_once(use_last_fetch: bool, stamp_holder: list[str]) -> None:
 
     if not xray_available():
         log("WARNING: xray binary not available; skipping live test.")
+        save_failed_log(failures)
+        return
+
+    if not xray_config_preflight():
+        log("ERROR: stopping this cycle before proxy tests; Xray's config schema did not pass preflight.")
         save_failed_log(failures)
         return
 
