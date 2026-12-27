@@ -33,6 +33,10 @@ jobs:
     env:
       SAVE_ERROR_LOGS: ${{ github.event_name == 'workflow_dispatch' && inputs.save_error_logs }}
       ENABLE_SPEEDTEST: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_speedtest }}
+      # How many days of timestamped archive/log/geolocation files to
+      # keep in the repository. Older files are deleted by the
+      # "Prune Old Archives" step on every run. latest/ is not pruned.
+      MAX_RETENTION_DAYS: '30'
 
     steps:
       - name: Checkout Repository
@@ -149,6 +153,44 @@ jobs:
           # Make sure 'script.py' matches your actual Python script filename.
           "$PYTHON_BIN" script.py --once
 
+      # Delete timestamped archive/log/geolocation files older than
+      # MAX_RETENTION_DAYS so the repository does not grow forever.
+      # Runs before the artifact uploads and the commit, so pruned
+      # files leave both. latest/ has stable names and is never pruned.
+      - name: Prune Old Archives
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          case "$MAX_RETENTION_DAYS" in
+            ''|*[!0-9]*|0)
+              echo "MAX_RETENTION_DAYS='$MAX_RETENTION_DAYS' is not a positive number, skipping prune."
+              exit 0
+              ;;
+          esac
+
+          # Keep today plus the previous (MAX_RETENTION_DAYS - 1) days,
+          # i.e. MAX_RETENTION_DAYS calendar days of files in total.
+          cutoff=$(date -d "-$((MAX_RETENTION_DAYS - 1)) days" +'%Y-%m-%d')
+          echo "Pruning files older than $cutoff (MAX_RETENTION_DAYS=$MAX_RETENTION_DAYS)"
+
+          for base in archive_all logs geolocation; do
+            [ -d "$base" ] || continue
+            for file in "$base"/*; do
+              [ -f "$file" ] || continue
+              name=$(basename "$file")
+              day=${name%%_*}
+              case "$day" in
+                [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])
+                  if [ "$day" \< "$cutoff" ]; then
+                    echo "Deleting $file"
+                    rm -f "$file"
+                  fi
+                  ;;
+              esac
+            done
+          done
+
       # Archive outputs are always uploaded, regardless of the error-log toggle.
       - name: Upload Proxy Archives
         if: always()
@@ -236,6 +278,13 @@ jobs:
             fi
             echo "Error-log saving is ON."
           else
+            # Still stage deletions of already-tracked log files, so
+            # retention pruning removes old logs from the repository
+            # even when new error logs are not being saved. Untracked
+            # new logs stay uncommitted, as before.
+            if [[ -d "logs" ]]; then
+              git add -u -- logs/
+            fi
             echo "Error-log saving is OFF. Logs will not be committed."
           fi
 
