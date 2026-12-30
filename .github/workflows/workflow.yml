@@ -26,12 +26,12 @@ jobs:
       contents: write
 
     # Manual runs follow the checkbox. Scheduled runs leave error-log retention OFF.
-    # Speedtest is the opposite: scheduled runs default ON, manual runs follow
-    # the enable_speedtest checkbox. The script reads ENABLE_SPEEDTEST from
+    # Speedtest is OFF on scheduled runs; manual runs follow the
+    # enable_speedtest checkbox. The script reads ENABLE_SPEEDTEST from
     # the environment ("true"/"false"); when unset it defaults to ON.
     env:
       SAVE_ERROR_LOGS: ${{ github.event_name == 'workflow_dispatch' && inputs.save_error_logs }}
-      ENABLE_SPEEDTEST: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_speedtest }}
+      ENABLE_SPEEDTEST: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_speedtest }}
       # How many days of timestamped archive/log/geolocation files to
       # keep in the repository. Older files are deleted by the
       # "Prune Old Archives" step on every run. latest/ is not pruned.
@@ -206,6 +206,17 @@ jobs:
                   for uri in buckets[cc]:
                       out.write(uri + "\n")
               print(f"  regions/{cc}.txt: {len(buckets[cc])} config(s)")
+
+          # regions/all.txt: every recommended-region config combined,
+          # in REGIONS order (AE first ... SG last).
+          all_path = os.path.join(OUT_DIR, "all.txt")
+          all_count = 0
+          with open(all_path, "w", encoding="utf-8", newline="\n") as out:
+              for cc in REGIONS:
+                  for uri in buckets[cc]:
+                      out.write(uri + "\n")
+                      all_count += 1
+          print(f"  regions/all.txt: {all_count} config(s)")
           print(f"Split {total} config(s) from {SOURCE} into {OUT_DIR}/")
           PYEOF
 
