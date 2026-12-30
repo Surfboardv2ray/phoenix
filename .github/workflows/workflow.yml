@@ -31,7 +31,7 @@ jobs:
     # the environment ("true"/"false"); when unset it defaults to ON.
     env:
       SAVE_ERROR_LOGS: ${{ github.event_name == 'workflow_dispatch' && inputs.save_error_logs }}
-      ENABLE_SPEEDTEST: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_speedtest }}
+      ENABLE_SPEEDTEST: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_speedtest }}
       # How many days of timestamped archive/log/geolocation files to
       # keep in the repository. Older files are deleted by the
       # "Prune Old Archives" step on every run. latest/ is not pruned.
