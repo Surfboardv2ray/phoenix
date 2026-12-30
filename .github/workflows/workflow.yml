@@ -19,6 +19,13 @@ on:
         type: boolean
         default: true
 
+# Never run two updates at once: a second run (scheduled or manual) queues
+# behind the first instead of racing it to push. Does not stop human
+# commits during a run; the push retry in the commit step handles those.
+concurrency:
+  group: auto-update-proxies
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-22.04
@@ -26,7 +33,7 @@ jobs:
       contents: write
 
     # Manual runs follow the checkbox. Scheduled runs leave error-log retention OFF.
-    # Speedtest is OFF on scheduled runs; manual runs follow the
+    # Speedtest is ON on scheduled runs; manual runs follow the
     # enable_speedtest checkbox. The script reads ENABLE_SPEEDTEST from
     # the environment ("true"/"false"); when unset it defaults to ON.
     env:
@@ -396,5 +403,30 @@ jobs:
             echo "No archive, latest-list, geolocation, or log changes to commit."
           else
             git commit -m "🤖 Auto-update proxy lists and geolocation results [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+
+            # The run takes ~19 minutes, so main can advance meanwhile
+            # (a manual commit, or an overlapping run) and the push is
+            # rejected as non-fast-forward. Retry: fetch the new main,
+            # rebase this run's commit onto it, push again. In a rebase,
+            # "-X theirs" favours the commit being replayed (this run's
+            # freshly generated lists) over the remote's older copies,
+            # while files only the remote has (its archives) are kept.
+            push_ok=false
+            for attempt in 1 2 3; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                push_ok=true
+                break
+              fi
+              echo "Push rejected (attempt ${attempt}/3); rebasing onto latest ${GITHUB_REF_NAME}..."
+              git fetch origin "${GITHUB_REF_NAME}"
+              if ! git rebase -X theirs FETCH_HEAD; then
+                git rebase --abort || true
+                echo "::error::Rebase onto latest ${GITHUB_REF_NAME} failed."
+                exit 1
+              fi
+            done
+            if [[ "$push_ok" != "true" ]]; then
+              echo "::error::Push still rejected after 3 attempts."
+              exit 1
+            fi
           fi
