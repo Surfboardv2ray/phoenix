@@ -1,4 +1,3 @@
-
 name: Auto Update Proxies
 
 on:
@@ -153,6 +152,63 @@ jobs:
           # Make sure 'script.py' matches your actual Python script filename.
           "$PYTHON_BIN" script.py --once
 
+      # Split latest/grpass.txt into regions/<CC>.txt for the recommended
+      # gaming exit regions (AE BH SA TR QA KW OM DE SG), one config per
+      # line. Country comes from the geolocation remark script.py writes
+      # ({flag}{CC}_{n}_@Surfboardv2ray; actual egress IP country).
+      # Every region file is always written, empty when nothing matches,
+      # so regions/AE.txt etc. always exist. regions/ is never pruned.
+      - name: Split Recommended Regions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "$PYTHON_BIN" - <<'PYEOF'
+          import base64, json, os, re, sys
+          from urllib.parse import unquote
+
+          REGIONS = ["AE", "BH", "SA", "TR", "QA", "KW", "OM", "DE", "SG"]
+          SOURCE = os.path.join("latest", "grpass.txt")
+          OUT_DIR = "regions"
+          REMARK_RE = re.compile(r"([A-Z]{2})_\d+_@Surfboardv2ray")
+
+          def remark_of(uri):
+              if uri.startswith("vmess://"):
+                  try:
+                      raw = uri[len("vmess://"):].split("#", 1)[0]
+                      raw += "=" * (-len(raw) % 4)
+                      data = json.loads(base64.b64decode(raw).decode("utf-8", "replace"))
+                      return str(data.get("ps", ""))
+                  except Exception:
+                      return ""
+              if "#" in uri:
+                  return unquote(uri.rsplit("#", 1)[1])
+              return ""
+
+          os.makedirs(OUT_DIR, exist_ok=True)
+          buckets = {cc: [] for cc in REGIONS}
+          total = 0
+          if os.path.isfile(SOURCE):
+              with open(SOURCE, encoding="utf-8", errors="ignore") as fh:
+                  for line in fh:
+                      uri = line.strip()
+                      if not uri:
+                          continue
+                      total += 1
+                      m = REMARK_RE.search(remark_of(uri))
+                      if m and m.group(1) in buckets:
+                          buckets[m.group(1)].append(uri)
+          else:
+              print(f"::warning::{SOURCE} not found; writing empty region files.")
+
+          for cc in REGIONS:
+              path = os.path.join(OUT_DIR, f"{cc}.txt")
+              with open(path, "w", encoding="utf-8", newline="\n") as out:
+                  for uri in buckets[cc]:
+                      out.write(uri + "\n")
+              print(f"  regions/{cc}.txt: {len(buckets[cc])} config(s)")
+          print(f"Split {total} config(s) from {SOURCE} into {OUT_DIR}/")
+          PYEOF
+
       # Delete timestamped archive/log/geolocation files older than
       # MAX_RETENTION_DAYS so the repository does not grow forever.
       # Runs before the artifact uploads and the commit, so pruned
@@ -271,6 +327,15 @@ jobs:
             find geolocation -maxdepth 1 -type f -printf '  %p (%s bytes)\n' || true
           fi
 
+          # Always stage the recommended-region lists (regions/<CC>.txt).
+          # -f ensures that files are included even if regions/ is
+          # accidentally listed in .gitignore.
+          if [[ -d "regions" ]]; then
+            git add -f -A -- regions/
+            echo "Region lists staged for repository commit."
+            find regions -maxdepth 1 -type f -printf '  %p (%s bytes)\n' || true
+          fi
+
           # Save logs to the repository only when the toggle is ON.
           if [[ "$SAVE_ERROR_LOGS" == "true" ]]; then
             if [[ -d "logs" ]]; then
@@ -282,7 +347,10 @@ jobs:
             # retention pruning removes old logs from the repository
             # even when new error logs are not being saved. Untracked
             # new logs stay uncommitted, as before.
-            if [[ -d "logs" ]]; then
+            # Guard: 'git add -u -- logs/' fails with a pathspec error
+            # when no log files are tracked (the normal state for
+            # scheduled runs), which killed the whole commit step.
+            if [[ -d "logs" ]] && [[ -n "$(git ls-files -- logs/)" ]]; then
               git add -u -- logs/
             fi
             echo "Error-log saving is OFF. Logs will not be committed."
@@ -304,7 +372,7 @@ jobs:
               fi
             fi
           done < <(
-            git diff --cached --name-only -z -- archive_all/ latest/ geolocation/ logs/
+            git diff --cached --name-only -z -- archive_all/ latest/ geolocation/ logs/ regions/
           )
 
           echo "Skipped ${skipped_large_files} oversized file(s) from Git staging."
